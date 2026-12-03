@@ -23,6 +23,7 @@
  *   -n N     broj uzoraka, 0 = do Ctrl+C                    (podrazumevano 0)
  *   -k F     faktor za prikaz napona na konektoru           (podrazumevano 3.3406 za single-ended
  *            (AINM = AVSS), inace 1.0)
+ *   -I R     strujni ulaz: ispis struje I = Vadc / R [mA], R = otpornost santa u ohm (npr. 30)
  *   -B N     burnout test (provera prekinutog ulaza): struja u AINP
  *            1 = 0.5 uA, 2 = 2 uA, 3 = 4 uA                  (podrazumevano 0 = iskljuceno)
  *   -t N     PT100 kanal 1..4: 4-zicno ratiometrijsko merenje (IOUT0 200 uA, REFIN1 = Rref 4k99,
@@ -188,6 +189,7 @@ typedef struct {
     unsigned    fs;         /* FS sinc3 filtera                             */
     long        n_samples;  /* 0 = beskonacno                               */
     double      disp_factor;/* faktor za prikaz napona na konektoru         */
+    double      shunt_ohm;  /* -I: otpornost santa [ohm], 0 = bez prikaza struje */
     unsigned    burnout;    /* BURNOUT_n kod 0..3 (0 = iskljuceno)          */
     unsigned    pt100;      /* 0 = naponski rezim, 1..4 = PT100 kanal        */
     unsigned    pga;        /* PGA_n kod, gain = 2^pga                      */
@@ -667,7 +669,8 @@ static int run_measurement(int fd, const test_cfg_t *c)
                    ain_name(c->ainp), ain_name(c->ainm), (unsigned)code, (unsigned)code);
             if (c->bipolar) printf(" [rel. %+d]", (int)code - 0x800000);
             printf("  Vadc=%+9.6f V", v_adc);
-            if (c->disp_factor != 1.0) printf("  Vkonektor=%+9.4f V", v_con);
+            if (c->shunt_ohm > 0.0)        printf("  I=%+9.4f mA", v_adc / c->shunt_ohm * 1000.0);
+            else if (c->disp_factor != 1.0) printf("  Vkonektor=%+9.4f V", v_con);
             printf("\n");
             stats_add(&st, v_adc);
             printed++;
@@ -689,7 +692,10 @@ static int run_measurement(int fd, const test_cfg_t *c)
         printf("\nSTATISTIKA (%lu uzoraka): srednja = %+.6f V, min = %+.6f V, max = %+.6f V, "
                "p-p = %.1f uV, sigma = %.1f uV\n",
                st.n, st.mean, st.min, st.max, (st.max - st.min) * 1e6, sd * 1e6);
-        if (c->disp_factor != 1.0)
+        if (c->shunt_ohm > 0.0)
+            printf("                       I = srednja / %.3f ohm = %+.4f mA (sigma %.2f uA)\n",
+                   c->shunt_ohm, st.mean / c->shunt_ohm * 1000.0, sd / c->shunt_ohm * 1e6);
+        else if (c->disp_factor != 1.0)
             printf("                       srednja * %.3f = %+.4f V\n", c->disp_factor, st.mean * c->disp_factor);
     }
     return 0;
@@ -819,7 +825,7 @@ static int spi_reliability_test(int fd, long n)
 
 static void usage(const char *prog)
 {
-    printf("Upotreba: %s [-p AINP] [-m AINM|avss] [-d] [-b] [-f FS] [-n N] [-k F] [-B N] [-t N] [-r N] [-s HZ] [-D DEV] [-v]\n"
+    printf("Upotreba: %s [-p AINP] [-m AINM|avss] [-d] [-b] [-f FS] [-n N] [-k F] [-I R] [-B N] [-t N] [-r N] [-s HZ] [-D DEV] [-v]\n"
            "  -p N     pozitivni ulaz AIN0..AIN15 (default 3)\n"
            "  -m N     negativni ulaz 0..15 ili 'avss' (default avss = single-ended)\n"
            "  -d       dijagnostika: meri (AVDD-AVSS)/6, ocekivano ~0.55 V za AVDD = 3.3 V\n"
@@ -827,6 +833,7 @@ static void usage(const char *prog)
            "  -f FS    FS sinc3 filtera 1..2047 (default 48 -> 50 SPS); ODR = 76800/32/FS\n"
            "  -n N     broj uzoraka (0 = do Ctrl+C)\n"
            "  -k F     faktor za prikaz napona na konektoru (default 3.3406 za single-ended, inace 1)\n"
+           "  -I R     strujni ulaz: prikaz struje I = Vadc / R u mA (R = sant u ohm, npr. 30)\n"
            "  -B N     burnout test (provera prekinutog ulaza): 1 = 0.5 uA, 2 = 2 uA, 3 = 4 uA\n"
            "  -t N     PT100 kanal 1..4 (IOUT0 200 uA na AIN(3N-3), merenje AIN(3N-2)-AIN(3N-1), REFIN1)\n"
            "  -r N     test pouzdanosti SPI-a: N citanja ID-a i obrazaca upisanih u OFFSET_1\n"
@@ -865,11 +872,12 @@ int main(int argc, char **argv)
     cfg.fs = 48;
     cfg.n_samples = 0;
     cfg.disp_factor = 1.0;
+    cfg.shunt_ohm = 0.0;
     cfg.burnout = 0;
     cfg.pt100 = 0;
     cfg.pga = ADC_PGA_CODE;
 
-    while ((opt = getopt(argc, argv, "p:m:dbf:n:k:B:t:r:s:D:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:m:dbf:n:k:I:B:t:r:s:D:vh")) != -1) {
         switch (opt) {
         case 'p':
             if (parse_long(optarg, 0, 15, &v) < 0) { fprintf(stderr, "-p: 0..15\n"); return EXIT_FAILURE; }
@@ -896,6 +904,13 @@ int main(int argc, char **argv)
             if (end == optarg || *end != '\0' || k == 0.0) { fprintf(stderr, "-k: broj != 0\n"); return EXIT_FAILURE; }
             cfg.disp_factor = k;
             k_set = 1;
+            break;
+        }
+        case 'I': {
+            char *end = NULL;
+            double r = strtod(optarg, &end);
+            if (end == optarg || *end != '\0' || r <= 0.0) { fprintf(stderr, "-I: otpornost santa > 0 [ohm]\n"); return EXIT_FAILURE; }
+            cfg.shunt_ohm = r;
             break;
         }
         case 'B':
