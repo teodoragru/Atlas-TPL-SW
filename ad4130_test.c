@@ -21,18 +21,20 @@
  *   -b       bipolarno (offset binary) kodiranje            (podrazumevano unipolarno / straight binary)
  *   -f FS    FS filtera sinc3, 1..2047                      (podrazumevano 48 -> 50 SPS)
  *   -n N     broj uzoraka, 0 = do Ctrl+C                    (podrazumevano 0)
- *   -k F     faktor za prikaz napona na konektoru           (podrazumevano 4.3 za single-ended
+ *   -k F     faktor za prikaz napona na konektoru           (podrazumevano 3.3406 za single-ended
  *            (AINM = AVSS), inace 1.0)
  *   -B N     burnout test (provera prekinutog ulaza): struja u AINP
  *            1 = 0.5 uA, 2 = 2 uA, 3 = 4 uA                  (podrazumevano 0 = iskljuceno)
  *   -t N     PT100 kanal 1..4: 4-zicno ratiometrijsko merenje (IOUT0 200 uA, REFIN1 = Rref 4k99,
  *            gain 8), ispis R [ohm] i T [C]. Postavlja AINP/AINM/IOUT sam, -p/-m se ignorisu.
+ *   -r N     test pouzdanosti SPI-a (N citanja ID-a i obrazaca u OFFSET_1), bez merenja
+ *   -s HZ    brzina SPI-a u Hz                              (podrazumevano 1000000)
  *   -D DEV   SPI uredjaj                                    (podrazumevano /dev/spidev0.0)
  *   -v       ispis sirovih SPI bajtova
  *   -h       pomoc
  *
  * Primeri:
- *   ./ad4130_test -p 3             AIN3 prema AVSS, prikazuje i napon * 4.3
+ *   ./ad4130_test -p 3             AIN3 prema AVSS, prikazuje i napon * 3.3406
  *   ./ad4130_test -d -n 50         dijagnostika, ocekivano ~0.55 V (AVDD = 3.3 V)
  *   ./ad4130_test -t 1 -n 50       PT100_1 (IOUT AIN0, merenje AIN1-AIN2), 100 ohm -> ~0 C
  *   ./ad4130_test -p 4 -m 5        diferencijalno AIN4 - AIN5 (strujni ulaz Iin1)
@@ -67,7 +69,7 @@
 #define ADC_VREF_V          2.5         /* interna referenca, INT_REF_VAL = 0 -> 2.5 V   */
 #define ADC_PGA_CODE        0           /* PGA_n za naponski rezim: 0 -> gain 1          */
 #define AD4130_MCLK_HZ      76800.0     /* interni oscilator                             */
-#define SE_DISP_FACTOR      (43.0 / 10.0) /* single-ended (AINM = AVSS): Vkonektor = Vadc * 4.3 */
+#define SE_DISP_FACTOR      (33406.0 / 10000.0) /* single-ended (AINM = AVSS): Vkonektor = Vadc * 3.3406 */
 
 #define USE_CS_PIN          1           /* 1 = CSB_EN=1 (4-wire, CS uokviruje transfer),
                                            0 = CSB_EN=0 (3-wire, CS se ignorise).
@@ -117,6 +119,7 @@
 #define REG_CHANNEL(m)      (0x09 + (m))    /* 3 bajta, m = 0..15 */
 #define REG_CONFIG(n)       (0x19 + (n))    /* 2 bajta, n = 0..7  */
 #define REG_FILTER(n)       (0x21 + (n))    /* 3 bajta, n = 0..7  */
+#define REG_OFFSET(n)       (0x29 + (n))    /* 3 bajta, n = 0..7, reset 0x800000 */
 
 /* STATUS bitovi */
 #define ST_RDYB             0x80    /* 0 = podatak spreman, 1 = nije spreman */
@@ -191,6 +194,7 @@ typedef struct {
 } test_cfg_t;
 
 static int g_verbose = 0;
+static uint32_t g_speed_hz = SPI_SPEED_HZ;
 static volatile sig_atomic_t g_stop = 0;
 
 static void on_sigint(int sig)
@@ -215,7 +219,7 @@ static int spi_xfer(int fd, const uint8_t *tx, uint8_t *rx, int len)
     tr.tx_buf = (uintptr_t)tx;
     tr.rx_buf = (uintptr_t)rx;
     tr.len = (uint32_t)len;
-    tr.speed_hz = SPI_SPEED_HZ;
+    tr.speed_hz = g_speed_hz;
     tr.bits_per_word = SPI_BITS;
     tr.cs_change = 0;
 
@@ -693,23 +697,142 @@ static int run_measurement(int fd, const test_cfg_t *c)
 
 
 /* ====================================================================== */
+/* 5b) TEST POUZDANOSTI SPI-a (-r N)                                       */
+/*                                                                         */
+/*  1. ID registar (samo citanje, uvek 0x05) se cita N puta.               */
+/*  2. U OFFSET_1 (setup 1 se ne koristi, ceo registar R/W) se upisuju     */
+/*     obrasci i svaki se cita nazad N puta:                               */
+/*       - procitane vrednosti se razlikuju medjusobno -> greska u CITANJU */
+/*         (MISO / SCLK)                                                   */
+/*       - uvek ista, ali pogresna vrednost            -> greska u UPISU   */
+/*         (MOSI / SCLK), cip je primio pogresne bitove                    */
+/*  Ispisuje se i koji bitovi "skacu": +1 = procitana 1 umesto 0,          */
+/*  -0 = procitana 0 umesto 1.                                             */
+/* ====================================================================== */
+
+static void print_bit_errors(const unsigned *extra1, const unsigned *miss1, int nbits)
+{
+    int b, any = 0;
+
+    for (b = nbits - 1; b >= 0; b--) {
+        if (extra1[b] || miss1[b]) {
+            printf("      bit %2d: %u x (0->1), %u x (1->0)\n", b, extra1[b], miss1[b]);
+            any = 1;
+        }
+    }
+    if (!any) printf("      nijedan bit nije pogresan\n");
+}
+
+static int spi_reliability_test(int fd, long n)
+{
+    static const uint32_t patterns[] = { 0x000000, 0xFFFFFF, 0xAAAAAA, 0x555555, 0x0F0F0F, 0xF0F0F0, 0x123456 };
+    unsigned extra1[24], miss1[24];
+    uint32_t v, first;
+    long i, err, total_err = 0;
+    size_t p;
+    int b, consistent, verbose_save = g_verbose;
+
+    printf("TEST POUZDANOSTI SPI-a: %ld citanja po testu, SPI %u Hz\n\n", n, (unsigned)g_speed_hz);
+
+    /* reset i idle, da ADC ne konvertuje tokom testa */
+    if (cfg_soft_reset(fd) < 0) return -1;
+    if (ad4130_write_reg(fd, REG_ADC_CONTROL,
+                         (USE_CS_PIN ? ADC_CTRL_CSB_EN : 0) | ADC_CTRL_MODE(ADC_MODE_IDLE), 2) < 0) return -1;
+    usleep(1000);
+
+    /* 0) citanje registara koji se NE upisuju, sa poznatom reset vrednoscu.
+     *    Ako su i oni pogresni, kvari se CITANJE (MISO), a ne upis. */
+    printf("  Reset vrednosti (bez upisa):\n");
+    for (b = 1; b < 8; b++) {
+        uint32_t cfgv = 0, offv = 0;
+        if (ad4130_read_reg(fd, REG_CONFIG(b), 2, &cfgv) < 0) return -1;
+        if (ad4130_read_reg(fd, REG_OFFSET(b), 3, &offv) < 0) return -1;
+        printf("    CONFIG_%d = 0x%04X (ocek. 0x0000) %s   OFFSET_%d = 0x%06X (ocek. 0x800000) %s\n",
+               b, (unsigned)cfgv, cfgv == 0 ? "OK" : "<-- GRESKA",
+               b, (unsigned)offv, offv == 0x800000 ? "OK" : "<-- GRESKA");
+        if (cfgv != 0) total_err++;
+        if (offv != 0x800000) total_err++;
+    }
+    printf("\n");
+
+    /* 1) ID */
+    memset(extra1, 0, sizeof(extra1));
+    memset(miss1, 0, sizeof(miss1));
+    err = 0;
+    for (i = 0; i < n && !g_stop; i++) {
+        if (ad4130_read_reg(fd, REG_ID, 1, &v) < 0) return -1;
+        if (v != 0x05) {
+            if (err < 5) printf("    citanje %ld: ID = 0x%02X\n", i, (unsigned)v);
+            err++;
+            for (b = 0; b < 8; b++) {
+                if ((v & ~0x05u) & (1u << b)) extra1[b]++;
+                if ((~v & 0x05u) & (1u << b)) miss1[b]++;
+            }
+        }
+    }
+    printf("  ID (0x05):        %ld / %ld pogresnih citanja %s\n", err, i, err ? "[GRESKA]" : "[OK]");
+    if (err) print_bit_errors(extra1, miss1, 8);
+    total_err += err;
+
+    /* 2) obrasci u OFFSET_1 */
+    g_verbose = 0;
+    for (p = 0; p < sizeof(patterns) / sizeof(patterns[0]) && !g_stop; p++) {
+        memset(extra1, 0, sizeof(extra1));
+        memset(miss1, 0, sizeof(miss1));
+        err = 0;
+        consistent = 1;
+        first = 0;
+        if (ad4130_write_reg(fd, REG_OFFSET(1), patterns[p], 3) < 0) return -1;
+        for (i = 0; i < n && !g_stop; i++) {
+            if (ad4130_read_reg(fd, REG_OFFSET(1), 3, &v) < 0) return -1;
+            if (i == 0) first = v;
+            else if (v != first) consistent = 0;
+            if (v != patterns[p]) {
+                if (err < 3) printf("    citanje %ld: 0x%06X\n", i, (unsigned)v);
+                err++;
+                for (b = 0; b < 24; b++) {
+                    if ((v & ~patterns[p]) & (1u << b)) extra1[b]++;
+                    if ((~v & patterns[p]) & (1u << b)) miss1[b]++;
+                }
+            }
+        }
+        printf("  OFFSET_1 0x%06X: %ld / %ld pogresnih citanja", (unsigned)patterns[p], err, i);
+        if (!err)                printf(" [OK]\n");
+        else if (consistent)     printf(" [GRESKA U UPISU] (uvek procitano 0x%06X)\n", (unsigned)first);
+        else                     printf(" [GRESKA U CITANJU] (vrednosti se menjaju)\n");
+        if (err) print_bit_errors(extra1, miss1, 24);
+        total_err += err;
+    }
+    g_verbose = verbose_save;
+
+    ad4130_write_reg(fd, REG_OFFSET(1), 0x800000, 3);   /* vrati reset vrednost */
+
+    printf("\nUKUPNO: %ld pogresnih citanja -> %s\n", total_err,
+           total_err ? "SPI NIJE pouzdan" : "SPI radi pouzdano na ovoj brzini");
+    return total_err ? -1 : 0;
+}
+
+
+/* ====================================================================== */
 /* 6) main()                                                               */
 /* ====================================================================== */
 
 static void usage(const char *prog)
 {
-    printf("Upotreba: %s [-p AINP] [-m AINM|avss] [-d] [-b] [-f FS] [-n N] [-k F] [-B N] [-t N] [-D DEV] [-v]\n"
+    printf("Upotreba: %s [-p AINP] [-m AINM|avss] [-d] [-b] [-f FS] [-n N] [-k F] [-B N] [-t N] [-r N] [-s HZ] [-D DEV] [-v]\n"
            "  -p N     pozitivni ulaz AIN0..AIN15 (default 3)\n"
            "  -m N     negativni ulaz 0..15 ili 'avss' (default avss = single-ended)\n"
            "  -d       dijagnostika: meri (AVDD-AVSS)/6, ocekivano ~0.55 V za AVDD = 3.3 V\n"
            "  -b       bipolarno (offset binary) kodiranje (default unipolarno)\n"
            "  -f FS    FS sinc3 filtera 1..2047 (default 48 -> 50 SPS); ODR = 76800/32/FS\n"
            "  -n N     broj uzoraka (0 = do Ctrl+C)\n"
-           "  -k F     faktor za prikaz napona na konektoru (default 4.3 za single-ended, inace 1)\n"
+           "  -k F     faktor za prikaz napona na konektoru (default 3.3406 za single-ended, inace 1)\n"
            "  -B N     burnout test (provera prekinutog ulaza): 1 = 0.5 uA, 2 = 2 uA, 3 = 4 uA\n"
            "  -t N     PT100 kanal 1..4 (IOUT0 200 uA na AIN(3N-3), merenje AIN(3N-2)-AIN(3N-1), REFIN1)\n"
+           "  -r N     test pouzdanosti SPI-a: N citanja ID-a i obrazaca upisanih u OFFSET_1\n"
+           "  -s HZ    brzina SPI-a u Hz (default %u)\n"
            "  -D DEV   SPI uredjaj (default %s)\n"
-           "  -v       ispis sirovih SPI bajtova\n", prog, SPI_DEVICE_DEFAULT);
+           "  -v       ispis sirovih SPI bajtova\n", prog, SPI_SPEED_HZ, SPI_DEVICE_DEFAULT);
 }
 
 static int parse_long(const char *s, long lo, long hi, long *out)
@@ -728,10 +851,10 @@ int main(int argc, char **argv)
 {
     test_cfg_t cfg;
     int opt, fd, rc, k_set = 0;
+    long spi_test_n = 0;
     long v;
     uint8_t mode = SPI_MODE_AD4130;
     uint8_t bits = SPI_BITS;
-    uint32_t speed = SPI_SPEED_HZ;
 
     /* podrazumevane vrednosti: AIN3 prema AVSS, unipolarno, 50 SPS */
     cfg.spi_dev = SPI_DEVICE_DEFAULT;
@@ -746,7 +869,7 @@ int main(int argc, char **argv)
     cfg.pt100 = 0;
     cfg.pga = ADC_PGA_CODE;
 
-    while ((opt = getopt(argc, argv, "p:m:dbf:n:k:B:t:D:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:m:dbf:n:k:B:t:r:s:D:vh")) != -1) {
         switch (opt) {
         case 'p':
             if (parse_long(optarg, 0, 15, &v) < 0) { fprintf(stderr, "-p: 0..15\n"); return EXIT_FAILURE; }
@@ -783,6 +906,14 @@ int main(int argc, char **argv)
             if (parse_long(optarg, 1, 4, &v) < 0) { fprintf(stderr, "-t: 1..4\n"); return EXIT_FAILURE; }
             cfg.pt100 = (unsigned)v;
             break;
+        case 'r':
+            if (parse_long(optarg, 1, 100000000L, &v) < 0) { fprintf(stderr, "-r: >= 1\n"); return EXIT_FAILURE; }
+            spi_test_n = v;
+            break;
+        case 's':
+            if (parse_long(optarg, 1000, 5000000L, &v) < 0) { fprintf(stderr, "-s: 1000..5000000\n"); return EXIT_FAILURE; }
+            g_speed_hz = (uint32_t)v;
+            break;
         case 'D': cfg.spi_dev = optarg; break;
         case 'v': g_verbose = 1; break;
         case 'h':
@@ -800,7 +931,7 @@ int main(int argc, char **argv)
         cfg.ainm = (uint8_t)(3 * cfg.pt100 - 1);
         cfg.pga = PT100_PGA_CODE;
     }
-    /* bez -k: single-ended naponski ulaz se mnozi sa 4.3, diferencijalno / dijagnostika / PT100 ne */
+    /* bez -k: single-ended naponski ulaz se mnozi sa 3.3406, diferencijalno / dijagnostika / PT100 ne */
     if (!k_set)
         cfg.disp_factor = (!cfg.diag_avdd && !cfg.pt100 && cfg.ainm == AIN_AVSS) ? SE_DISP_FACTOR : 1.0;
 
@@ -828,13 +959,19 @@ int main(int argc, char **argv)
     }
     if (ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 ||
         ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0 ||
-        ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0) {
+        ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &g_speed_hz) < 0) {
         perror("podesavanje SPI parametara");
         close(fd);
         return EXIT_FAILURE;
     }
 
     signal(SIGINT, on_sigint);
+
+    if (spi_test_n > 0) {                       /* samo test SPI-a, bez merenja */
+        rc = spi_reliability_test(fd, spi_test_n);
+        close(fd);
+        return (rc == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
 
     rc = ad4130_configure(fd, &cfg);            /* <-- sva konfiguracija je gore, u sekciji 4 */
     if (rc == 0) rc = run_measurement(fd, &cfg);/* <-- merenje, sekcija 5 */
